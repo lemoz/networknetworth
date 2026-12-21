@@ -107,17 +107,26 @@ function methodNotAllowed(res, allow) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Only an explicit service shutdown should stop all live requests until restart.
+let twitterDiscontinued = false;
+const shutdown = { ok: false, error: 'service_discontinued', message: 'Live X lookups are unavailable because TwitterAPI.io has shut down.' };
+
 // Free/unsubscribed twitterapi.io accounts are limited to ~0.2 QPS (1 req / 5s),
 // so back off and retry on 429 instead of failing.
 async function tw(path, params, retries = 3) {
   const url = new URL(API + path);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   for (let attempt = 0; ; attempt++) {
+    if (twitterDiscontinued) return shutdown;
     const r = await fetch(url, { headers: { 'X-API-Key': KEY } });
     if (r.status === 429 && attempt < retries) { await sleep(5500); continue; }
     const text = await r.text();
     let body;
     try { body = JSON.parse(text); } catch { body = { status: 'error', message: 'non-JSON from upstream', raw: text.slice(0, 200) }; }
+    if (r.status === 410 && body?.code === 'service_discontinued') {
+      twitterDiscontinued = true;
+      return shutdown;
+    }
     return { httpStatus: r.status, body };
   }
 }
@@ -130,6 +139,7 @@ function creditsExhausted(body) { return !!(body && body.message && /credit/i.te
 async function lookup(handle, max) {
   // 1) profile (for real display name + true total follower count)
   const info = await tw('/twitter/user/info', { userName: handle });
+  if (info === shutdown) return shutdown;
   // HTTP 402 (or a "credits" message) = out of credits, NOT a missing account.
   if (info.httpStatus === 402 || creditsExhausted(info.body)) {
     twitterCreditsOutUntil = Date.now() + 10 * 60_000;
@@ -165,6 +175,7 @@ async function lookup(handle, max) {
   let diag = null;
   for (let guard = 0; out.length < cap && guard < 40; guard++) {
     const page = await tw('/twitter/user/followers', { userName: handle, cursor, pageSize: 100 });
+    if (page === shutdown) return shutdown;
     if (guard === 0) diag = { httpStatus: page.httpStatus, status: page.body && page.body.status, code: page.body && page.body.code, msg: page.body && page.body.msg, flen: (page.body && Array.isArray(page.body.followers)) ? page.body.followers.length : 'NA', keys: page.body ? Object.keys(page.body) : null };
     // out of credits mid-pagination: do NOT return a truncated/empty sample as
     // success (that caches a real account as ~$0). Fail loudly + trip the breaker.
@@ -240,7 +251,7 @@ async function sweepPool(target, pool, onHit) {
   const queue = pool.slice();
   let aborted = false;
   async function worker() {
-    while (queue.length && !aborted) {
+    while (queue.length && !aborted && !twitterDiscontinued) {
       const p = queue.shift();
       const r = await tw('/twitter/user/check_follow_relationship', { source_user_name: p.handle, target_user_name: target }, 2).catch(() => null);
       if (r && (r.httpStatus === 402 || creditsExhausted(r.body))) { aborted = true; break; }
@@ -248,6 +259,7 @@ async function sweepPool(target, pool, onHit) {
     }
   }
   await Promise.all(Array.from({ length: SWEEP_CONC }, worker));
+  if (twitterDiscontinued) throw new Error(shutdown.error);
   if (aborted) { twitterCreditsOutUntil = Date.now() + 10 * 60_000; throw new Error('sample_failed:no_credits'); }
 }
 
@@ -402,8 +414,7 @@ async function buildBoard(handle) {
   // the daily lookup budget too, so builds can't bypass DAILY_CAP.
   if (!hit && !dailyAllowed()) throw new Error('sample_failed:daily_cap');
   let result = hit ? JSON.parse(hit.payload) : await lookup(handle, 200);
-  // genuine missing account is terminal; anything else is a transient/retryable
-  // failure and must NOT be reported to the user as "doesn't exist".
+  // A provider failure must never tell the visitor that the account doesn't exist.
   if (!result.ok) throw new Error(result.error === 'not_found' ? 'not_found' : 'sample_failed:' + result.error);
   if (!hit) { countLookup(); cacheWrite(cacheKey, JSON.stringify(result)); }
 
@@ -591,6 +602,7 @@ const server = createServer(async (req, res) => {
     const hit = cacheRead(cacheKey);
     if (hit) { logLookup({ handle, cap, cached: hit.from }); return send(res, 200, hit.payload); }
 
+    if (twitterDiscontinued) return send(res, 200, JSON.stringify(shutdown));
     if (!ipAllowed(clientIp(req)))
       return send(res, 429, JSON.stringify({ ok: false, error: 'rate_limited', message: 'Too many lookups from your address. Try again in a few minutes.' }));
     if (!dailyAllowed())
@@ -634,6 +646,8 @@ const server = createServer(async (req, res) => {
     if (!isRequest || cur.status !== 'none')
       return send(res, 200, JSON.stringify(cur));
     // new request: only start a build if the whole pipeline can actually run
+    if (twitterDiscontinued)
+      return send(res, 200, JSON.stringify({ status: 'offline', reason: shutdown.error, avgMs: avgBuildMs() }));
     const { glmAvailable } = await import('./glm.mjs');
     if (RESEARCH_DISABLED || !KEY || !glmAvailable() || Date.now() < twitterCreditsOutUntil) {
       logLookup({ handle, boardRequest: 'queued_offline' });

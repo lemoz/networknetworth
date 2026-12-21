@@ -587,6 +587,7 @@ function showPopulating(handle,st){
 }
 function boardFailMsg(handle,reason){
   reason=reason||"";
+  if(/service_discontinued/.test(reason)) return "Live X research is unavailable because TwitterAPI.io has shut down. Completed boards are still available.";
   if(/not_found/.test(reason)) return "@"+handle+" doesn't seem to exist on X (typo, or a protected/suspended account).";
   if(/insufficient_data/.test(reason)) return "We don't have enough researched people in @"+handle+"'s network yet to build a board. It's in the queue for when we do.";
   return "Couldn't finish building @"+handle+"'s board this time. It stays in our research queue — check back later.";
@@ -618,6 +619,7 @@ async function runAuto(handle,allowBuild){
     }
     if(st.status==="building"||st.status==="queued"){showPopulating(handle,st);return;}
     if(st.status==="offline"){
+      if(st.reason==="service_discontinued"){showError(boardFailMsg(handle,st.reason));return;}
       showError("Research for @"+handle+" could not start right now. No estimate was generated and no paid build was started; try again later.");
       return;
     }
